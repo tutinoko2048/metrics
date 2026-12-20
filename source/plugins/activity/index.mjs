@@ -37,13 +37,43 @@ export default async function({login, data, rest, q, account, imports}, {enabled
     }
     console.debug(`metrics/compute/${login}/plugins > activity > ${events.length} events loaded`)
 
+    //Events API payloads no longer embed pull request details nor pushed commits (since October 2025), so they are fetched separately
+    const pulls = new Map()
+    const pull = (repo, number) => {
+      const key = `${repo}#${number}`
+      if (!pulls.has(key)) {
+        const [owner, name] = repo.split("/")
+        pulls.set(key, rest.pulls.get({owner, repo: name, pull_number: number}).then(({data}) => data).catch(() => null))
+      }
+      return pulls.get(key)
+    }
+    const pushed = async (repo, {before, head}) => {
+      const [owner, name] = repo.split("/")
+      const format = ({sha, commit: {author: {email}, message}}) => ({sha, author: {email}, message})
+      try {
+        if ((!before) || (/^0+$/.test(before))) {
+          const {data} = await rest.repos.getCommit({owner, repo: name, ref: head})
+          return {size: 1, commits: [format(data)]}
+        }
+        const {data} = await rest.repos.compareCommitsWithBasehead({owner, repo: name, basehead: `${before}...${head}`})
+        return {size: data.total_commits, commits: data.commits.slice(-20).map(format)}
+      }
+      catch {
+        console.debug(`metrics/compute/${login}/plugins > activity > could not load commits for ${repo}@${head}`)
+        return {size: 0, commits: []}
+      }
+    }
+
     //Extract activity events
-    const activity = (await Promise.all(
-      events
-        .filter(({actor}) => account === "organization" ? true : actor.login?.toLocaleLowerCase() === login.toLocaleLowerCase())
-        .filter(({created_at}) => Number.isFinite(days) ? new Date(created_at) > new Date(Date.now() - days * 24 * 60 * 60 * 1000) : true)
-        .filter(event => visibility === "public" ? event.public : true)
-        .map(async ({type, payload, actor: {login: actor}, repo: {name: repo}, created_at}) => {
+    const candidates = events
+      .filter(({actor}) => account === "organization" ? true : actor.login?.toLocaleLowerCase() === login.toLocaleLowerCase())
+      .filter(({created_at}) => Number.isFinite(days) ? new Date(created_at) > new Date(Date.now() - days * 24 * 60 * 60 * 1000) : true)
+      .filter(event => visibility === "public" ? event.public : true)
+    const activity = []
+    for (const event of candidates) {
+      if (activity.length >= limit)
+        break
+      const parsed = await (async ({type, payload, actor: {login: actor}, repo: {name: repo}, created_at}) => {
           //See https://docs.github.com/en/free-pro-team@latest/developers/webhooks-and-events/github-event-types
           const timestamp = new Date(created_at)
           if (!imports.filters.repo(repo, skipped))
@@ -111,16 +141,23 @@ export default async function({login, data, rest, q, account, imports}, {enabled
             }
             //Pull requests events
             case "PullRequestEvent": {
-              if (!["opened", "closed"].includes(payload.action))
+              if (!["opened", "closed", "merged"].includes(payload.action))
                 return null
-              const {action, pull_request: {user: {login: user}, title, number, body: content, additions: added, deletions: deleted, changed_files: changed, merged}} = payload
+              const pr = payload.pull_request?.user ? payload.pull_request : await pull(repo, payload.pull_request?.number ?? payload.number)
+              if (!pr)
+                return null
+              const {action} = payload, {user: {login: user}, title, number, body: content, additions: added, deletions: deleted, changed_files: changed} = pr
+              const merged = (action === "merged") || (pr.merged)
               if (!imports.filters.text(user, ignored))
                 return null
               return {type: "pr", actor, timestamp, repo, action: (action === "closed") && (merged) ? "merged" : action, user, title, number, content: await imports.markdown(content, {mode: markdown, codelines}), lines: {added, deleted}, files: {changed}}
             }
             //Reviewed a pull request
             case "PullRequestReviewEvent": {
-              const {review: {state: review}, pull_request: {user: {login: user}, number, title}} = payload
+              const pr = payload.pull_request?.user ? payload.pull_request : await pull(repo, payload.pull_request?.number)
+              if (!pr)
+                return null
+              const {review: {state: review}} = payload, {user: {login: user}, number, title} = pr
               if (!imports.filters.text(user, ignored))
                 return null
               return {type: "review", actor, timestamp, repo, review, user, number, title}
@@ -129,7 +166,10 @@ export default async function({login, data, rest, q, account, imports}, {enabled
             case "PullRequestReviewCommentEvent": {
               if (!["created"].includes(payload.action))
                 return null
-              const {pull_request: {user: {login: user}, title, number}, comment: {body: content, performed_via_github_app: mobile}} = payload
+              const pr = payload.pull_request?.user ? payload.pull_request : await pull(repo, payload.pull_request?.number)
+              if (!pr)
+                return null
+              const {comment: {body: content, performed_via_github_app: mobile}} = payload, {user: {login: user}, title, number} = pr
               if (!imports.filters.text(user, ignored))
                 return null
               return {type: "comment", on: "pr", actor, timestamp, repo, content: await imports.markdown(content, {mode: markdown, codelines}), user, mobile, number, title}
@@ -137,6 +177,8 @@ export default async function({login, data, rest, q, account, imports}, {enabled
             //Pushed commits
             case "PushEvent": {
               let {size, commits, ref} = payload
+              if (!commits)
+                ({size, commits} = await pushed(repo, payload))
               commits = commits.filter(({author: {email}}) => imports.filters.text(email, ignored))
               if (!commits.length)
                 return null
@@ -163,11 +205,10 @@ export default async function({login, data, rest, q, account, imports}, {enabled
               return null
             }
           }
-        }),
-    ))
-      .filter(event => event)
-      .filter(event => filter.includes("all") || filter.includes(event.type))
-      .slice(0, limit)
+        })(event)
+      if ((parsed) && ((filter.includes("all")) || (filter.includes(parsed.type))))
+        activity.push(parsed)
+    }
 
     //Results
     return {timestamps, events: activity}
